@@ -1,9 +1,147 @@
 import streamlit as st
 import pickle
+import sqlite3
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import bcrypt
 from pathlib import Path
+
+# Set the page options before loading model assets or showing app content.
+st.set_page_config(
+    page_title="Diabetes dashboard",
+    page_icon=":material/monitor_heart:",
+    layout="wide",
+)
+
+# Create the database tables automatically beside this app file.
+project_dir = Path(__file__).resolve().parent
+database_path = project_dir / "app_data.db"
+
+database_connection = sqlite3.connect(str(database_path))
+database_connection.execute(
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        email TEXT UNIQUE NOT NULL,
+        password_hash BLOB NOT NULL
+    )
+    """
+)
+database_connection.execute(
+    """
+    CREATE TABLE IF NOT EXISTS assessments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        date_time TEXT NOT NULL,
+        pregnancies INTEGER NOT NULL,
+        glucose REAL NOT NULL,
+        blood_pressure REAL NOT NULL,
+        skin_thickness REAL NOT NULL,
+        insulin REAL NOT NULL,
+        bmi REAL NOT NULL,
+        dpf REAL NOT NULL,
+        age INTEGER NOT NULL,
+        probability REAL NOT NULL,
+        risk_level TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users (id)
+    )
+    """
+)
+database_connection.commit()
+database_connection.close()
+
+# Initialize the account and existing dashboard state once per browser session.
+if "logged_in_user_id" not in st.session_state:
+    st.session_state.logged_in_user_id = None
+if "logged_in_email" not in st.session_state:
+    st.session_state.logged_in_email = None
+if "last_input" not in st.session_state:
+    st.session_state.last_input = None
+
+# Show account screens and stop the app when no user is logged in.
+if st.session_state.logged_in_user_id is None:
+    st.title("Diabetes ML app", icon=":material/monitor_heart:")
+    st.caption("Sign in to use the app and save your health history.")
+
+    login_tab, signup_tab = st.tabs(["Login", "Sign up"])
+
+    with login_tab:
+        with st.form("login_form"):
+            login_email = st.text_input("Email")
+            login_password = st.text_input("Password", type="password")
+            login_submitted = st.form_submit_button(
+                "Login",
+                icon=":material/login:",
+                type="primary",
+                width="stretch",
+            )
+
+        if login_submitted:
+            login_email = login_email.strip().lower()
+            if login_email == "" or login_password == "":
+                st.error("Please enter both email and password.")
+            else:
+                database_connection = sqlite3.connect(str(database_path))
+                user_row = database_connection.execute(
+                    "SELECT id, email, password_hash FROM users WHERE email = ?",
+                    (login_email,),
+                ).fetchone()
+                database_connection.close()
+
+                if user_row is None:
+                    st.error("Email or password is incorrect.")
+                else:
+                    password_matches = bcrypt.checkpw(
+                        login_password.encode("utf-8"),
+                        user_row[2],
+                    )
+                    if password_matches:
+                        st.session_state.logged_in_user_id = user_row[0]
+                        st.session_state.logged_in_email = user_row[1]
+                        st.rerun()
+                    else:
+                        st.error("Email or password is incorrect.")
+
+    with signup_tab:
+        with st.form("signup_form"):
+            signup_email = st.text_input("Email")
+            signup_password = st.text_input("Password", type="password")
+            signup_submitted = st.form_submit_button(
+                "Sign up",
+                icon=":material/person_add:",
+                type="primary",
+                width="stretch",
+            )
+
+        if signup_submitted:
+            signup_email = signup_email.strip().lower()
+            if signup_email == "" or signup_password == "":
+                st.error("Please enter both email and password.")
+            else:
+                database_connection = sqlite3.connect(str(database_path))
+                existing_user = database_connection.execute(
+                    "SELECT id FROM users WHERE email = ?",
+                    (signup_email,),
+                ).fetchone()
+
+                if existing_user is not None:
+                    database_connection.close()
+                    st.error("That email is already registered.")
+                else:
+                    password_hash = bcrypt.hashpw(
+                        signup_password.encode("utf-8"),
+                        bcrypt.gensalt(),
+                    )
+                    database_connection.execute(
+                        "INSERT INTO users (email, password_hash) VALUES (?, ?)",
+                        (signup_email, password_hash),
+                    )
+                    database_connection.commit()
+                    database_connection.close()
+                    st.success("Account created. Please log in.")
+
+    st.stop()
 
 # Load model & scaler
 @st.cache_resource
@@ -17,23 +155,61 @@ def load_prediction_assets():
 
 model, scaler = load_prediction_assets()
 
-st.set_page_config(
-    page_title="Diabetes dashboard",
-    page_icon=":material/monitor_heart:",
-    layout="wide",
-)
+# Return simple health suggestions without AI or external services.
+def get_health_suggestions(pregnancies, glucose, blood_pressure, skin_thickness, insulin, bmi, dpf, age, risk_level):
+    suggestions = []
 
-# Store last user input
-if "last_input" not in st.session_state:
-    st.session_state.last_input = None
+    if risk_level == "High" or glucose >= 200:
+        suggestions.append("Please consult a doctor.")
+
+    if bmi >= 25:
+        suggestions.append(
+            "Gradual weight loss and about 150 minutes per week of moderate exercise, "
+            "such as brisk walking, may help."
+        )
+
+    if glucose >= 140:
+        suggestions.append(
+            "Cut sugary drinks and refined carbs, and choose high-fibre foods."
+        )
+
+    if blood_pressure >= 90:
+        suggestions.append(
+            "Reduce salt and check your blood pressure regularly."
+        )
+
+    if age >= 45:
+        suggestions.append("Consider regular diabetes screening.")
+
+    if (
+        risk_level != "High"
+        and glucose < 200
+        and bmi < 25
+        and glucose < 140
+        and blood_pressure < 90
+        and age < 45
+    ):
+        suggestions.append(
+            "Keep healthy habits, including regular activity, balanced meals, "
+            "and routine health checks."
+        )
+
+    return suggestions
 
 # ---------------- SIDEBAR ---------------- #
 st.sidebar.title("Diabetes ML app", icon=":material/monitor_heart:")
 st.sidebar.caption("XGBoost-based diabetes prediction")
+st.sidebar.caption(f"Signed in: {st.session_state.logged_in_email}")
+
+# Log out and clear the account from this browser session.
+if st.sidebar.button("Logout", icon=":material/logout:"):
+    st.session_state.logged_in_user_id = None
+    st.session_state.logged_in_email = None
+    st.rerun()
 
 page = st.sidebar.radio(
     "Navigate",
-    ["Dashboard", "Predict", "About"],
+    ["Dashboard", "Predict", "My Health History", "About"],
 )
 
 # ---------------- DASHBOARD PAGE ---------------- #
@@ -150,7 +326,7 @@ elif page == "Predict":
 
         st.caption(f"Estimated diabetes probability: {probability * 100:.2f}%")
 
-        # 📊 Risk Gauge Meter
+        # Display the existing risk gauge with its existing colours.
         gauge = go.Figure(go.Indicator(
             mode="gauge+number",
             value=probability * 100,
@@ -170,7 +346,191 @@ elif page == "Predict":
             gauge,
             alt=f"Diabetes risk gauge showing {probability * 100:.2f} percent",
         )
+
+        # Set the saved risk category from the requested probability ranges.
+        if probability * 100 < 30:
+            risk_level = "Low"
+        elif probability * 100 < 70:
+            risk_level = "Moderate"
+        else:
+            risk_level = "High"
+
+        # Save this assessment only for the currently logged-in user.
+        database_connection = sqlite3.connect(str(database_path))
+        database_connection.execute(
+            """
+            INSERT INTO assessments (
+                user_id,
+                date_time,
+                pregnancies,
+                glucose,
+                blood_pressure,
+                skin_thickness,
+                insulin,
+                bmi,
+                dpf,
+                age,
+                probability,
+                risk_level
+            )
+            VALUES (?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                st.session_state.logged_in_user_id,
+                pregnancies,
+                glucose,
+                blood_pressure,
+                skin_thickness,
+                insulin,
+                bmi,
+                dpf,
+                age,
+                float(probability),
+                risk_level,
+            ),
+        )
+        database_connection.commit()
+        database_connection.close()
+
+        # Show the simple health suggestions after the prediction and gauge.
+        suggestions = get_health_suggestions(
+            pregnancies,
+            glucose,
+            blood_pressure,
+            skin_thickness,
+            insulin,
+            bmi,
+            dpf,
+            age,
+            risk_level,
+        )
+        st.subheader("Health suggestions")
+        for suggestion in suggestions:
+            st.write("- " + suggestion)
+
+        st.caption(
+            "This is a screening tool for education, not a medical diagnosis. "
+            "Please consult a doctor."
+        )
         st.toast("Prediction complete", icon=":material/check:")
+
+# ---------------- HEALTH HISTORY PAGE ---------------- #
+elif page == "My Health History":
+    st.title("My Health History", icon=":material/history:")
+
+    # Read only assessments that belong to the logged-in user.
+    database_connection = sqlite3.connect(str(database_path))
+    history_rows = database_connection.execute(
+        """
+        SELECT id, date_time, pregnancies, glucose, blood_pressure,
+               skin_thickness, insulin, bmi, dpf, age, probability, risk_level
+        FROM assessments
+        WHERE user_id = ?
+        ORDER BY id DESC
+        """,
+        (st.session_state.logged_in_user_id,),
+    ).fetchall()
+    database_connection.close()
+
+    if len(history_rows) == 0:
+        st.info("No assessments saved yet.")
+    else:
+        history_frame = pd.DataFrame(
+            history_rows,
+            columns=[
+                "id",
+                "date_time",
+                "pregnancies",
+                "glucose",
+                "blood_pressure",
+                "skin_thickness",
+                "insulin",
+                "bmi",
+                "dpf",
+                "age",
+                "probability",
+                "risk_level",
+            ],
+        )
+
+        # Create a readable table while keeping the newest assessment first.
+        display_frame = history_frame.drop(columns=["id"]).copy()
+        display_frame["Probability (%)"] = display_frame["probability"] * 100
+        display_frame = display_frame.drop(columns=["probability"])
+        display_frame = display_frame[
+            [
+                "date_time",
+                "risk_level",
+                "Probability (%)",
+                "pregnancies",
+                "glucose",
+                "blood_pressure",
+                "skin_thickness",
+                "insulin",
+                "bmi",
+                "dpf",
+                "age",
+            ]
+        ]
+
+        st.dataframe(
+            display_frame,
+            hide_index=True,
+            alt="Your past diabetes assessments, newest first",
+        )
+
+        # Sort oldest to newest before drawing each health trend.
+        chart_frame = history_frame.sort_values("id", ascending=True).copy()
+        chart_frame["Probability (%)"] = chart_frame["probability"] * 100
+
+        st.subheader("Probability over time")
+        st.line_chart(
+            chart_frame,
+            x="date_time",
+            y="Probability (%)",
+            alt="Your diabetes probability trend over time",
+        )
+
+        st.subheader("Glucose over time")
+        st.line_chart(
+            chart_frame,
+            x="date_time",
+            y="glucose",
+            alt="Your glucose trend over time",
+        )
+
+        st.subheader("BMI over time")
+        st.line_chart(
+            chart_frame,
+            x="date_time",
+            y="bmi",
+            alt="Your BMI trend over time",
+        )
+
+        # Compare only the latest two assessments for a plain-text summary.
+        if len(history_frame) == 1:
+            st.write("There is nothing to compare yet.")
+        else:
+            latest_probability = history_frame.iloc[0]["probability"] * 100
+            previous_probability = history_frame.iloc[1]["probability"] * 100
+            difference = latest_probability - previous_probability
+
+            if difference > 0:
+                st.write(
+                    "Your risk went up by "
+                    + f"{difference:.2f}"
+                    + " percentage points since your last check."
+                )
+            elif difference < 0:
+                st.write(
+                    "Your risk went down by "
+                    + f"{abs(difference):.2f}"
+                    + " percentage points since your last check."
+                )
+            else:
+                st.write(
+                    "Your risk stayed the same as your last check."
+                )
 
 # ---------------- ABOUT PAGE ---------------- #
 else:
