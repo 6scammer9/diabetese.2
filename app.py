@@ -1,13 +1,13 @@
 import streamlit as st
 import pickle
+import json
 import sqlite3
 import numpy as np
 import pandas as pd
-import plotly 
-import plotly.express as px
 import plotly.graph_objects as go
 import bcrypt
 from pathlib import Path
+from tensorflow.keras.models import load_model
 
 # Set the page options before loading model assets or showing app content.
 st.set_page_config(
@@ -32,18 +32,18 @@ database_connection.execute(
 )
 database_connection.execute(
     """
-    CREATE TABLE IF NOT EXISTS assessments (
+    CREATE TABLE IF NOT EXISTS hba1c_assessments (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER NOT NULL,
         date_time TEXT NOT NULL,
-        pregnancies INTEGER NOT NULL,
-        glucose REAL NOT NULL,
-        blood_pressure REAL NOT NULL,
-        skin_thickness REAL NOT NULL,
-        insulin REAL NOT NULL,
+        age REAL NOT NULL,
+        gender INTEGER NOT NULL,
         bmi REAL NOT NULL,
-        dpf REAL NOT NULL,
-        age INTEGER NOT NULL,
+        blood_pressure_systolic REAL NOT NULL,
+        glucose_level REAL NOT NULL,
+        hba1c REAL NOT NULL,
+        family_history INTEGER NOT NULL,
+        hypertension_status INTEGER NOT NULL,
         probability REAL NOT NULL,
         risk_level TEXT NOT NULL,
         FOREIGN KEY (user_id) REFERENCES users (id)
@@ -149,16 +149,77 @@ if st.session_state.logged_in_user_id is None:
 @st.cache_resource
 def load_prediction_assets():
     project_dir = Path(__file__).resolve().parent
-    with open(project_dir / "diabetes_model.pkl", "rb") as model_file:
-        model = pickle.load(model_file)
+    with open(project_dir / "best_model.json", encoding="utf-8") as details_file:
+        model_details = json.load(details_file)
+    name = model_details["name"]
+    if name == "MLP":
+        model = load_model(project_dir / "mlp.keras")
+    elif name == "LSTM":
+        model = load_model(project_dir / "lstm.keras")
+    elif name == "SVM":
+        with open(project_dir / "svm.pkl", "rb") as model_file:
+            model = pickle.load(model_file)
+    elif name == "XGBClassifier":
+        with open(project_dir / "xgb.pkl", "rb") as model_file:
+            model = pickle.load(model_file)
+    else:
+        raise ValueError(f"Unknown model name in best_model.json: {name}")
     with open(project_dir / "scaler.pkl", "rb") as scaler_file:
         scaler = pickle.load(scaler_file)
-    return model, scaler
+    return model, scaler, float(model_details["threshold"]), name
 
-model, scaler = load_prediction_assets()
+model, scaler, threshold, best_model_name = load_prediction_assets()
+
+# Classify the likely diabetes type using the requested screening rules.
+def classify_diabetes_type(
+    hba1c,
+    glucose,
+    bmi,
+    is_pregnant,
+    age_at_diagnosis,
+    on_insulin_now,
+    insulin_started_within_1yr,
+):
+    if hba1c < 5.7 and glucose < 140:
+        return "No diabetes pattern", "HbA1c and glucose are in the normal range."
+    if hba1c < 6.5 and glucose < 200:
+        return "Prediabetes range", "HbA1c 5.7-6.4%. Type classification does not apply."
+    if is_pregnant:
+        return "Possible gestational diabetes", "Needs confirmation by an obstetrician."
+    if age_at_diagnosis is None:
+        return (
+            "Probable Type 2 (default)",
+            "Most diabetes cases are Type 2. Type cannot be determined without diagnosis history.",
+        )
+    if age_at_diagnosis < 30 and on_insulin_now and insulin_started_within_1yr:
+        return (
+            "Probable Type 1",
+            "Diagnosed before 30 and on insulin since early after diagnosis.",
+        )
+    if age_at_diagnosis < 40 and on_insulin_now and insulin_started_within_1yr:
+        return "Possible Type 1", "Needs antibody testing."
+    if on_insulin_now and insulin_started_within_1yr and bmi < 25:
+        return (
+            "Possible adult-onset insulin-dependent diabetes (e.g. LADA)",
+            "Needs antibody and C-peptide tests.",
+        )
+    return "Probable Type 2", "Pattern fits Type 2. Confirm with a clinician."
+
+# Load cleaned dataset values for prediction input limits and chart references.
+dataset = pd.read_csv(project_dir / "diabetes_dataset Version 2.csv")
+dataset = dataset.drop_duplicates().dropna()
+
+# Return a probability from the selected model using its required input shape.
+def predict_probability(model, model_name, scaled_input):
+    if model_name == "MLP":
+        return float(model.predict(scaled_input, verbose=0)[0][0])
+    if model_name == "LSTM":
+        lstm_input = scaled_input.reshape(1, scaled_input.shape[1], 1)
+        return float(model.predict(lstm_input, verbose=0)[0][0])
+    return float(model.predict_proba(scaled_input)[0][1])
 
 # Return simple health suggestions without AI or external services.
-def get_health_suggestions(pregnancies, glucose, blood_pressure, skin_thickness, insulin, bmi, dpf, age, risk_level):
+def get_health_suggestions(glucose, blood_pressure, bmi, age, risk_level):
     suggestions = []
 
     if risk_level == "High" or glucose >= 200:
@@ -200,7 +261,7 @@ def get_health_suggestions(pregnancies, glucose, blood_pressure, skin_thickness,
 
 # ---------------- SIDEBAR ---------------- #
 st.sidebar.title("Diabetes ML app", icon=":material/monitor_heart:")
-st.sidebar.caption("XGBoost-based diabetes prediction")
+st.sidebar.caption(f"{best_model_name}-based diabetes prediction")
 st.sidebar.caption(f"Signed in: {st.session_state.logged_in_email}")
 
 # Log out and clear the account from this browser session.
@@ -221,8 +282,8 @@ if page == "Dashboard":
 
     col1, col2, col3 = st.columns(3)
 
-    col1.metric("Model", "XGBoost", border=True)
-    col2.metric("Features", "8", border=True)
+    col1.metric("Model", best_model_name, border=True)
+    col2.metric("Features", str(len(scaler.feature_names_in_)), border=True)
     if st.session_state.last_input is None:
         col3.metric("Status", "Waiting", border=True)
     else:
@@ -230,12 +291,16 @@ if page == "Dashboard":
 
     st.subheader("Normal vs. your medical data")
 
-    normal_values = [1, 100, 70, 20, 80, 22, 0.5, 30]
-
-    features = [
-        "Pregnancies", "Glucose", "Blood Pressure",
-        "Skin Thickness", "Insulin", "BMI",
-        "Diabetes Pedigree Function", "Age"
+    features = ["Age", "BMI", "Blood pressure", "Glucose", "HbA1c"]
+    normal_values = [
+        float(dataset[column].median())
+        for column in [
+            "Age",
+            "BMI",
+            "Blood_Pressure_Systolic",
+            "Glucose_Level",
+            "HbA1c",
+        ]
     ]
 
     if st.session_state.last_input is not None:
@@ -275,22 +340,93 @@ if page == "Dashboard":
 elif page == "Predict":
 
     st.title("Predict diabetes", icon=":material/biotech:")
-    st.caption("Enter all eight values, then run the prediction.")
+    st.caption(
+        "Enter all eight values, then run the prediction. Type guidance is rule-based "
+        "because the dataset has no diabetes-type labels."
+    )
 
+    # Collect optional type-guidance details outside the form for responsive fields.
+    is_pregnant = st.checkbox("Pregnant")
+    already_diagnosed = st.checkbox("Already diagnosed with diabetes?")
+    if already_diagnosed:
+        age_at_diagnosis = st.number_input(
+            "Age at diagnosis",
+            min_value=0,
+            max_value=int(dataset["Age"].max()),
+            value=min(30, int(dataset["Age"].max())),
+        )
+        on_insulin_now = st.checkbox("Taking insulin now")
+        insulin_started_within_1yr = st.checkbox(
+            "Started insulin within 1 year of diagnosis"
+        )
+    else:
+        age_at_diagnosis = None
+        on_insulin_now = False
+        insulin_started_within_1yr = False
+
+    # Collect the eight model features with ranges and defaults from the CSV.
     with st.form("prediction_form"):
         col1, col2 = st.columns(2)
 
         with col1:
-            pregnancies = st.number_input("Pregnancies", min_value=0, max_value=20, value=0)
-            glucose = st.number_input("Glucose", min_value=0.0, max_value=300.0, value=100.0)
-            blood_pressure = st.number_input("Blood pressure", min_value=0.0, max_value=200.0, value=70.0)
-            skin_thickness = st.number_input("Skin thickness", min_value=0.0, max_value=150.0, value=20.0)
+            age = st.number_input(
+                "Age",
+                min_value=int(dataset["Age"].min()),
+                max_value=int(dataset["Age"].max()),
+                value=int(dataset["Age"].median()),
+            )
+            gender_options = sorted(dataset["Gender"].unique().tolist())
+            gender = st.selectbox(
+                "Gender",
+                gender_options,
+                index=gender_options.index(dataset["Gender"].mode().iloc[0]),
+            )
+            bmi = st.number_input(
+                "BMI",
+                min_value=float(dataset["BMI"].min()),
+                max_value=float(dataset["BMI"].max()),
+                value=float(dataset["BMI"].median()),
+            )
+            blood_pressure = st.number_input(
+                "Blood pressure (systolic)",
+                min_value=float(dataset["Blood_Pressure_Systolic"].min()),
+                max_value=float(dataset["Blood_Pressure_Systolic"].max()),
+                value=float(dataset["Blood_Pressure_Systolic"].median()),
+            )
 
         with col2:
-            insulin = st.number_input("Insulin", min_value=0.0, max_value=900.0, value=80.0)
-            bmi = st.number_input("BMI", min_value=0.0, max_value=100.0, value=22.0)
-            dpf = st.number_input("Diabetes pedigree function", min_value=0.0, max_value=10.0, value=0.5)
-            age = st.number_input("Age", min_value=1, max_value=120, value=30)
+            glucose = st.number_input(
+                "Glucose level",
+                min_value=float(dataset["Glucose_Level"].min()),
+                max_value=float(dataset["Glucose_Level"].max()),
+                value=float(dataset["Glucose_Level"].median()),
+            )
+            hba1c = st.number_input(
+                "HbA1c",
+                min_value=float(dataset["HbA1c"].min()),
+                max_value=float(dataset["HbA1c"].max()),
+                value=float(dataset["HbA1c"].median()),
+            )
+            family_history_options = sorted(
+                dataset["Family_History"].unique().tolist()
+            )
+            family_history = st.selectbox(
+                "Family history",
+                family_history_options,
+                index=family_history_options.index(
+                    dataset["Family_History"].mode().iloc[0]
+                ),
+            )
+            hypertension_options = sorted(
+                dataset["Hypertension_Status"].unique().tolist()
+            )
+            hypertension_status = st.selectbox(
+                "Hypertension status",
+                hypertension_options,
+                index=hypertension_options.index(
+                    dataset["Hypertension_Status"].mode().iloc[0]
+                ),
+            )
 
         submitted = st.form_submit_button(
             "Predict now",
@@ -301,27 +437,27 @@ elif page == "Predict":
 
     if submitted:
         with st.spinner("Analyzing medical data"):
-            input_data = np.array([[pregnancies, glucose, blood_pressure,
-                                    skin_thickness, insulin, bmi, dpf, age]])
-
-            st.session_state.last_input = input_data[0]
-
-            input_frame = pd.DataFrame(input_data, columns=[
-                "Pregnancies",
-                "Glucose",
-                "BloodPressure",
-                "SkinThickness",
-                "Insulin",
-                "BMI",
-                "DiabetesPedigreeFunction",
-                "Age",
-            ])
+            feature_values = {
+                "Age": age,
+                "Gender": {"Female": 0, "Male": 1}[gender],
+                "BMI": bmi,
+                "Blood_Pressure_Systolic": blood_pressure,
+                "Glucose_Level": glucose,
+                "HbA1c": hba1c,
+                "Family_History": {"No": 0, "Yes": 1}[family_history],
+                "Hypertension_Status": {"No": 0, "Yes": 1}[hypertension_status],
+            }
+            input_frame = pd.DataFrame(
+                [feature_values],
+                columns=scaler.feature_names_in_,
+            )
+            st.session_state.last_input = np.array(
+                [age, bmi, blood_pressure, glucose, hba1c]
+            )
             input_scaled = scaler.transform(input_frame)
+            probability = predict_probability(model, best_model_name, input_scaled)
 
-            prediction = model.predict(input_scaled)
-            probability = model.predict_proba(input_scaled)[0][1]
-
-        if prediction[0] == 1:
+        if probability >= threshold:
             st.error("Diabetic", icon=":material/warning:")
         else:
             st.success("Not diabetic", icon=":material/check_circle:")
@@ -349,6 +485,22 @@ elif page == "Predict":
             alt=f"Diabetes risk gauge showing {probability * 100:.2f} percent",
         )
 
+        # Always show the requested rule-based diabetes-type screening result.
+        type_label, type_explanation = classify_diabetes_type(
+            hba1c,
+            glucose,
+            bmi,
+            is_pregnant,
+            age_at_diagnosis,
+            on_insulin_now,
+            insulin_started_within_1yr,
+        )
+        st.info(f"**{type_label}**\n\n{type_explanation}")
+        st.caption(
+            "Type shown is a screening pattern based on published criteria, "
+            "not a diagnosis. Confirm with antibody and C-peptide tests."
+        )
+
         # Set the saved risk category from the requested probability ranges.
         if probability * 100 < 30:
             risk_level = "Low"
@@ -361,17 +513,17 @@ elif page == "Predict":
         database_connection = sqlite3.connect(str(database_path))
         database_connection.execute(
             """
-            INSERT INTO assessments (
+            INSERT INTO hba1c_assessments (
                 user_id,
                 date_time,
-                pregnancies,
-                glucose,
-                blood_pressure,
-                skin_thickness,
-                insulin,
-                bmi,
-                dpf,
                 age,
+                gender,
+                bmi,
+                blood_pressure_systolic,
+                glucose_level,
+                hba1c,
+                family_history,
+                hypertension_status,
                 probability,
                 risk_level
             )
@@ -379,14 +531,14 @@ elif page == "Predict":
             """,
             (
                 st.session_state.logged_in_user_id,
-                pregnancies,
-                glucose,
-                blood_pressure,
-                skin_thickness,
-                insulin,
-                bmi,
-                dpf,
                 age,
+                feature_values["Gender"],
+                bmi,
+                blood_pressure,
+                glucose,
+                hba1c,
+                feature_values["Family_History"],
+                feature_values["Hypertension_Status"],
                 float(probability),
                 risk_level,
             ),
@@ -396,13 +548,9 @@ elif page == "Predict":
 
         # Show the simple health suggestions after the prediction and gauge.
         suggestions = get_health_suggestions(
-            pregnancies,
             glucose,
             blood_pressure,
-            skin_thickness,
-            insulin,
             bmi,
-            dpf,
             age,
             risk_level,
         )
@@ -424,9 +572,10 @@ elif page == "My Health History":
     database_connection = sqlite3.connect(str(database_path))
     history_rows = database_connection.execute(
         """
-        SELECT id, date_time, pregnancies, glucose, blood_pressure,
-               skin_thickness, insulin, bmi, dpf, age, probability, risk_level
-        FROM assessments
+        SELECT id, date_time, age, gender, bmi, blood_pressure_systolic,
+               glucose_level, hba1c, family_history, hypertension_status,
+               probability, risk_level
+        FROM hba1c_assessments
         WHERE user_id = ?
         ORDER BY id DESC
         """,
@@ -442,14 +591,14 @@ elif page == "My Health History":
             columns=[
                 "id",
                 "date_time",
-                "pregnancies",
-                "glucose",
-                "blood_pressure",
-                "skin_thickness",
-                "insulin",
-                "bmi",
-                "dpf",
                 "age",
+                "gender",
+                "bmi",
+                "blood_pressure_systolic",
+                "glucose_level",
+                "hba1c",
+                "family_history",
+                "hypertension_status",
                 "probability",
                 "risk_level",
             ],
@@ -459,21 +608,44 @@ elif page == "My Health History":
         display_frame = history_frame.drop(columns=["id"]).copy()
         display_frame["Probability (%)"] = display_frame["probability"] * 100
         display_frame = display_frame.drop(columns=["probability"])
+        display_frame["gender"] = display_frame["gender"].map(
+            {0: "Female", 1: "Male"}
+        )
+        display_frame["family_history"] = display_frame["family_history"].map(
+            {0: "No", 1: "Yes"}
+        )
+        display_frame["hypertension_status"] = display_frame[
+            "hypertension_status"
+        ].map({0: "No", 1: "Yes"})
         display_frame = display_frame[
             [
                 "date_time",
                 "risk_level",
                 "Probability (%)",
-                "pregnancies",
-                "glucose",
-                "blood_pressure",
-                "skin_thickness",
-                "insulin",
-                "bmi",
-                "dpf",
                 "age",
+                "gender",
+                "bmi",
+                "blood_pressure_systolic",
+                "glucose_level",
+                "hba1c",
+                "family_history",
+                "hypertension_status",
             ]
         ]
+        display_frame = display_frame.rename(
+            columns={
+                "date_time": "Date and time",
+                "risk_level": "Risk level",
+                "age": "Age",
+                "gender": "Gender",
+                "bmi": "BMI",
+                "blood_pressure_systolic": "Systolic blood pressure",
+                "glucose_level": "Glucose",
+                "hba1c": "HbA1c",
+                "family_history": "Family history",
+                "hypertension_status": "Hypertension",
+            }
+        )
 
         st.dataframe(
             display_frame,
@@ -497,7 +669,7 @@ elif page == "My Health History":
         st.line_chart(
             chart_frame,
             x="date_time",
-            y="glucose",
+            y="glucose_level",
             alt="Your glucose trend over time",
         )
 
@@ -545,9 +717,9 @@ else:
             "using eight medical measurements."
         )
         st.markdown(
-            """
-- **Model:** XGBoost
-- **Dataset:** PIMA Indians Diabetes Dataset
+            f"""
+- **Model:** {best_model_name}
+- **Dataset:** Mendeley Type 2 diabetes dataset (1,500 records, includes HbA1c)
 - **Features:** 8 medical measurements
 """
         )
