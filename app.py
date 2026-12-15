@@ -3,6 +3,7 @@ import pickle
 import json
 import sqlite3
 import numpy as np
+import tensorflow  
 import pandas as pd
 import plotly.graph_objects as go
 import bcrypt
@@ -145,7 +146,7 @@ if st.session_state.logged_in_user_id is None:
 
     st.stop()
 
-# Load model & scaler
+# Load the selected model and scaler.
 @st.cache_resource
 def load_prediction_assets():
     project_dir = Path(__file__).resolve().parent
@@ -259,12 +260,11 @@ def get_health_suggestions(glucose, blood_pressure, bmi, age, risk_level):
 
     return suggestions
 
-# ---------------- SIDEBAR ---------------- #
+# Show the sidebar and page navigation.
 st.sidebar.title("Diabetes ML app", icon=":material/monitor_heart:")
 st.sidebar.caption(f"{best_model_name}-based diabetes prediction")
 st.sidebar.caption(f"Signed in: {st.session_state.logged_in_email}")
 
-# Log out and clear the account from this browser session.
 if st.sidebar.button("Logout", icon=":material/logout:"):
     st.session_state.logged_in_user_id = None
     st.session_state.logged_in_email = None
@@ -275,7 +275,7 @@ page = st.sidebar.radio(
     ["Dashboard", "Predict", "My Health History", "About"],
 )
 
-# ---------------- DASHBOARD PAGE ---------------- #
+# Show the dashboard.
 if page == "Dashboard":
 
     st.title("Diabetes prediction dashboard", icon=":material/analytics:")
@@ -336,7 +336,7 @@ if page == "Dashboard":
     else:
         st.info("Make a prediction first to see the comparison chart.")
 
-# ---------------- PREDICTION PAGE ---------------- #
+# Show prediction inputs and results.
 elif page == "Predict":
 
     st.title("Predict diabetes", icon=":material/biotech:")
@@ -564,7 +564,7 @@ elif page == "Predict":
         )
         st.toast("Prediction complete", icon=":material/check:")
 
-# ---------------- HEALTH HISTORY PAGE ---------------- #
+# Show health history.
 elif page == "My Health History":
     st.title("My Health History", icon=":material/history:")
 
@@ -706,7 +706,7 @@ elif page == "My Health History":
                     "Your risk stayed the same as your last check."
                 )
 
-# ---------------- ABOUT PAGE ---------------- #
+# Show project information.
 else:
 
     st.title("About this project", icon=":material/info:")

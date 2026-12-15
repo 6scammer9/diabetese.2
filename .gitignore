@@ -1,2 +1,8 @@
 app_data.db
+venv/
+test_env/
 __pycache__/
+*.pyc
+.env
+.DS_Store
+.ipynb_checkpoints/
