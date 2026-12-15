@@ -1,7 +1,7 @@
-streamlit
-numpy
-pandas
-plotly
-bcrypt
-xgboost
-scikit-learn
+streamlit==1.67.0
+numpy==2.3.3
+pandas==2.3.3
+plotly==7.2.0
+bcrypt==5.1.0
+xgboost==3.4.1
+scikit-learn==1.7.2
