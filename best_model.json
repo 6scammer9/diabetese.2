@@ -1,4 +1,4 @@
 {
-  "name": "SVM",
-  "threshold": 0.56
+  "name": "Ensemble",
+  "threshold": 0.49
 }

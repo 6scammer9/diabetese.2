@@ -9,6 +9,7 @@ import plotly.graph_objects as go
 import bcrypt
 from pathlib import Path
 from tensorflow.keras.models import load_model
+import model_utils  # noqa: F401 - required to unpickle custom estimators
 
 # Set the page options before loading model assets or showing app content.
 st.set_page_config(
@@ -153,15 +154,19 @@ def load_prediction_assets():
     with open(project_dir / "best_model.json", encoding="utf-8") as details_file:
         model_details = json.load(details_file)
     name = model_details["name"]
+    model_files = {
+        "SVM": "svm.pkl",
+        "XGBClassifier": "xgb.pkl",
+        "SplineLogReg": "spline_lr.pkl",
+        "FactorizedBayes": "factorized_bayes.pkl",
+        "Ensemble": "ensemble.pkl",
+    }
     if name == "MLP":
         model = load_model(project_dir / "mlp.keras")
     elif name == "LSTM":
         model = load_model(project_dir / "lstm.keras")
-    elif name == "SVM":
-        with open(project_dir / "svm.pkl", "rb") as model_file:
-            model = pickle.load(model_file)
-    elif name == "XGBClassifier":
-        with open(project_dir / "xgb.pkl", "rb") as model_file:
+    elif name in model_files:
+        with open(project_dir / model_files[name], "rb") as model_file:
             model = pickle.load(model_file)
     else:
         raise ValueError(f"Unknown model name in best_model.json: {name}")
@@ -210,14 +215,16 @@ def classify_diabetes_type(
 dataset = pd.read_csv(project_dir / "diabetes_dataset Version 2.csv")
 dataset = dataset.drop_duplicates().dropna()
 
-# Return a probability from the selected model using its required input shape.
-def predict_probability(model, model_name, scaled_input):
+# Return a probability from the selected model using its required input format.
+def predict_probability(model, model_name, input_frame, scaler):
     if model_name == "MLP":
+        scaled_input = scaler.transform(input_frame)
         return float(model.predict(scaled_input, verbose=0)[0][0])
     if model_name == "LSTM":
+        scaled_input = scaler.transform(input_frame)
         lstm_input = scaled_input.reshape(1, scaled_input.shape[1], 1)
         return float(model.predict(lstm_input, verbose=0)[0][0])
-    return float(model.predict_proba(scaled_input)[0][1])
+    return float(model.predict_proba(input_frame)[0][1])
 
 # Return simple health suggestions without AI or external services.
 def get_health_suggestions(glucose, blood_pressure, bmi, age, risk_level):
@@ -454,8 +461,12 @@ elif page == "Predict":
             st.session_state.last_input = np.array(
                 [age, bmi, blood_pressure, glucose, hba1c]
             )
-            input_scaled = scaler.transform(input_frame)
-            probability = predict_probability(model, best_model_name, input_scaled)
+            probability = predict_probability(
+                model,
+                best_model_name,
+                input_frame,
+                scaler,
+            )
 
         if probability >= threshold:
             st.error("Diabetic", icon=":material/warning:")
